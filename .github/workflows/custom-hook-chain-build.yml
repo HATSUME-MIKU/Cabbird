@@ -1,0 +1,135 @@
+name: custom-hook-chain-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['custom/**']
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.build/sccache
+      SCCACHE_CACHE_SIZE: 2G
+      SCCACHE_IDLE_TIMEOUT: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore dependency sources
+        id: dependency-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/windows-vs2022/_deps/*-src
+          key: windows-2022-dependency-sources-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', 'CMakePresets.json', '.github/workflows/windows.yml') }}
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sccache
+          key: windows-2022-sccache-v1-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            windows-2022-sccache-v1-${{ github.ref_name }}-
+            windows-2022-sccache-v1-main-
+            windows-2022-sccache-v1-
+      - name: Configure
+        shell: pwsh
+        env:
+          # Exact source-cache hits can skip both downloading and extracting.
+          CABBIRD_DEPENDENCIES_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
+        run: |
+          $arguments = @(
+            '-S', '.',
+            '-B', '.build/windows-vs2022',
+            '-G', 'Ninja Multi-Config',
+            '-DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo',
+            '-DCMAKE_DEFAULT_BUILD_TYPE=RelWithDebInfo',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=cl',
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            '-DCABBIRD_ENABLE_MSVC_MP=OFF',
+            '-DCABBIRD_ENABLE_PLUGIN_PCH=OFF',
+            '-DCABBIRD_ENABLE_HOOK_CHAIN_TESTS=ON',
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:CABBIRD_DEPENDENCIES_CACHED"
+          )
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $arguments += "-DCABBIRD_RELEASE_VERSION=$env:GITHUB_REF_NAME"
+          }
+          cmake @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save dependency sources
+        if: steps.dependency-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/windows-vs2022/_deps/*-src
+          key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
+      - name: Build selected targets
+        shell: pwsh
+        run: |
+          cmake --build .build/windows-vs2022 --config RelWithDebInfo --parallel --target cabbird_core_image SpecialKiboMarkers cabbird_plugin_tool cabbird_hook_chain_tests
+          $buildExit = $LASTEXITCODE
+          sccache --show-stats
+          sccache --stop-server | Out-Null
+          exit $buildExit
+      - name: Save sccache
+        if: steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+      - name: Run hook-chain test
+        shell: pwsh
+        run: |
+          ctest --test-dir .build/windows-vs2022 -C RelWithDebInfo --output-on-failure --no-tests=error -R '^cabbird_hook_chain_tests$'
+      - name: Check SpecialKiboMarkers localization
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/check_plugin_i18n.ps1 -Plugin SpecialKiboMarkers
+      - name: Check SpecialKiboMarkers compatibility profile
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/check_plugin_profiles.ps1 -Plugin SpecialKiboMarkers
+      - name: Validate SpecialKiboMarkers package
+        shell: pwsh
+        run: |
+          & .build/windows-vs2022/RelWithDebInfo/cabbird-plugin.exe validate .build/windows-vs2022/package/SpecialKiboMarkers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage custom hook-chain artifacts
+        shell: pwsh
+        run: |
+          $artifactRoot = Join-Path $env:GITHUB_WORKSPACE 'ci-artifacts'
+          New-Item -ItemType Directory -Path $artifactRoot | Out-Null
+          $pluginStage = Join-Path $artifactRoot 'SpecialKiboMarkers'
+          New-Item -ItemType Directory -Path $pluginStage | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE '.build/windows-vs2022/RelWithDebInfo/Cabbird.Core.dll') `
+            -Destination (Join-Path $artifactRoot 'Cabbird.Core.dll')
+          $packageRoot = Join-Path $env:GITHUB_WORKSPACE '.build/windows-vs2022/package/SpecialKiboMarkers'
+          foreach ($fileName in @('plugin.dll', 'manifest.json')) {
+            Copy-Item -LiteralPath (Join-Path $packageRoot $fileName) -Destination $pluginStage
+          }
+          foreach ($directoryName in @('locales', 'profile')) {
+            Copy-Item -LiteralPath (Join-Path $packageRoot $directoryName) -Destination $pluginStage -Recurse -Force
+          }
+
+          [string[]]$relativePaths = @(Get-ChildItem -LiteralPath $artifactRoot -Recurse -File |
+            ForEach-Object {
+              [IO.Path]::GetRelativePath($artifactRoot, $_.FullName).Replace('\', '/')
+            })
+          [Array]::Sort($relativePaths, [StringComparer]::Ordinal)
+          $checksums = foreach ($relativePath in $relativePaths) {
+            $sha256 = (Get-FileHash -LiteralPath (Join-Path $artifactRoot $relativePath) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$sha256  $relativePath"
+          }
+          $sumPath = Join-Path $artifactRoot 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sumPath, ($checksums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+      - name: Upload custom hook-chain artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cabbird-custom-hook-chain-windows-x64
+          path: ci-artifacts
+          if-no-files-found: error

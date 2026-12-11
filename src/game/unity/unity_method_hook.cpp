@@ -7,12 +7,19 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
-#include <map>
 #include <atomic>
 #include <charconv>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace cabbird {
@@ -30,6 +37,12 @@ struct Candidate {
 };
 struct Profile { std::vector<Candidate> candidates; std::string error; };
 std::atomic<std::shared_ptr<const Profile>> g_profile;
+struct MethodHookEntry {
+    void* ingress{};
+    void* canonical{};
+};
+std::mutex g_method_hook_entries_mutex;
+std::unordered_map<const il2cpp::MethodInfo*, MethodHookEntry> g_method_hook_entries;
 struct Layout {
     std::size_t pointer{}, flags{}, direct{}, virtual_pointer{}, mirror{}, klass{}, slot{}, count{}, vtable{}, stride{}, virtual_method{};
     std::uint8_t mask{};
@@ -86,7 +99,7 @@ const std::uint8_t* Relative(const void* address,std::uint8_t opcode) {
     return static_cast<const std::uint8_t*>(address)+5+displacement;
 }
 void Expect(const Bytes& bytes,std::size_t at,std::initializer_list<std::uint8_t> expected) {
-    if(at>bytes.size()||expected.size()>bytes.size()-at||!std::equal(expected.begin(),expected.end(),bytes.begin()+at))
+    if(at>bytes.size()||expected.size()>bytes.size()-at||!std::equal(expected.begin(),expected.end(),bytes.data()+at))
         throw std::runtime_error("Method dispatch instructions do not prove their layout");
 }
 std::uint32_t U32(const Bytes& bytes,std::size_t at) {
@@ -136,8 +149,11 @@ Layout Validate(const Candidate& c,HMODULE module) {
 struct Dispatch { void* entry{};const void* klass{};bool interpreted{};std::vector<void**> slots; };
 Dispatch Resolve(const il2cpp::MethodInfo* method,const Layout& l,HMODULE module,void* original=nullptr,void* detour=nullptr) {
     Dispatch result;void* native{};std::uint8_t flags{};
-    if(!method||!ReadAt(method,l.pointer,native)||(!detour&& !Executable(native,module))||
-        (detour&&native!=detour&&!Executable(native,module))||!ReadAt(method,l.flags,flags))
+    if(!method||!ReadAt(method,l.pointer,native)||!ReadAt(method,l.flags,flags))
+        throw std::runtime_error("Method dispatch entry is unavailable or no longer owned");
+    void* canonical{};
+    if(ResolveUnityMethodHookCanonicalEntry(method,native,&canonical))native=canonical;
+    if(!Executable(native,module))
         throw std::runtime_error("Method dispatch entry is unavailable or no longer owned");
     if(!(flags&l.mask)){
         if(detour)throw std::runtime_error("Method changed from interpreted to AOT");
@@ -145,12 +161,17 @@ Dispatch Resolve(const il2cpp::MethodInfo* method,const Layout& l,HMODULE module
     }
     void* entry{};
     if(!ReadAt(method,l.direct,entry))throw std::runtime_error("Interpreted direct entry is unreadable");
-    if(detour&&entry==detour)entry=original;
+    if(ResolveUnityMethodHookCanonicalEntry(method,entry,&canonical))entry=canonical;
     if(!Executable(entry,module)||(detour&&entry!=original))throw std::runtime_error("Interpreted effective entry changed");
     result.entry=entry;result.interpreted=true;
+    const auto aliases_entry=[&](void* value){
+        void* verified{};
+        if(ResolveUnityMethodHookCanonicalEntry(method,value,&verified))value=verified;
+        return value==entry;
+    };
     for(const auto offset:{l.direct,l.pointer,l.mirror,l.virtual_pointer}){
         void* value{};if(!ReadAt(method,offset,value))throw std::runtime_error("Method dispatch alias is unreadable");
-        if(value==entry||(detour&&value==detour))result.slots.push_back(reinterpret_cast<void**>(reinterpret_cast<std::uintptr_t>(method)+offset));
+        if(aliases_entry(value))result.slots.push_back(reinterpret_cast<void**>(reinterpret_cast<std::uintptr_t>(method)+offset));
     }
     std::uint16_t slot{};
     if(!ReadAt(method,l.klass,result.klass)||!ReadAt(method,l.slot,slot)||!result.klass||
@@ -162,7 +183,7 @@ Dispatch Resolve(const il2cpp::MethodInfo* method,const Layout& l,HMODULE module
             auto* address=reinterpret_cast<std::uint8_t*>(const_cast<void*>(result.klass))+l.vtable+slot*l.stride;
             void* value{};const void* actual{};
             if(!ReadAt(address,0,value)||!ReadAt(address,l.virtual_method,actual))throw std::runtime_error("Method vtable identity is unreadable");
-            if(actual==method&&(value==entry||(detour&&value==detour)))result.slots.push_back(reinterpret_cast<void**>(address));
+            if(actual==method&&aliases_entry(value))result.slots.push_back(reinterpret_cast<void**>(address));
         }
     }
     std::sort(result.slots.begin(),result.slots.end());result.slots.erase(std::unique(result.slots.begin(),result.slots.end()),result.slots.end());
@@ -172,35 +193,77 @@ Dispatch Resolve(const il2cpp::MethodInfo* method,const Layout& l,HMODULE module
 class SlotHook final:public HookOperations {
     struct Slot{void** address{};bool patched{};DWORD protection{};};
 public:
-    SlotHook(const il2cpp::MethodInfo* method,Layout layout,HMODULE module,const Dispatch& dispatch,void* detour)
-        :method_(method),layout_(layout),module_(module),original_(dispatch.entry),detour_(detour),klass_(dispatch.klass){
+    SlotHook(const il2cpp::MethodInfo* method,Layout layout,HMODULE module,const Dispatch& dispatch)
+        :method_(method),layout_(layout),module_(module),original_(dispatch.entry),klass_(dispatch.klass){
         for(auto* slot:dispatch.slots)slots_.push_back({slot});
     }
-    bool Enable()noexcept override{
-        if(coverage_lost_)return false;
-        try{for(auto& slot:slots_)if(!Exchange(slot,original_,detour_,true)){Disable();return false;}active_=true;return true;}
-        catch(...){Disable();return false;}
+    bool Create(void* ingress,void** original)noexcept override{
+        if(!ingress||!original||detour_)return false;
+        detour_=ingress;*original=original_;return true;
+    }
+    bool Enable() noexcept override {
+        if (coverage_lost_ || !detour_) return false;
+        if (!registered_) {
+            if (!RegisterCanonicalEntry()) return false;
+            registered_ = true;
+        }
+        for (auto& slot : slots_) {
+            if (Exchange(slot, original_, detour_, true)) continue;
+            coverage_lost_ = !Disable();
+            return false;
+        }
+        active_ = true;
+        return true;
     }
     bool Disable()noexcept override{
         bool ok=true;for(auto it=slots_.rbegin();it!=slots_.rend();++it)if(it->patched||it->protection)ok=Exchange(*it,detour_,original_,false)&&ok;
-        if(ok)active_=false;return ok;
+        if(ok){active_=false;if(registered_){UnregisterCanonicalEntry();registered_=false;}}return ok;
     }
     bool Remove()noexcept override{return Disable();}
-    bool Refresh()noexcept override{
-        if(coverage_lost_)return false;
-        if(!active_)return true;
-        try{
-            const auto dispatch=Resolve(method_,layout_,module_,original_,detour_);
-            if(dispatch.klass!=klass_)throw std::runtime_error("Method declaring identity changed");
-            for(auto* address:dispatch.slots){
-                auto found=std::find_if(slots_.begin(),slots_.end(),[&](const auto& slot){return slot.address==address;});
-                if(found==slots_.end()){slots_.push_back({address});found=std::prev(slots_.end());}
-                if(!Exchange(*found,original_,detour_,true))throw std::runtime_error("Method dispatch refresh lost ownership");
+    bool Refresh() noexcept override {
+        if (coverage_lost_) return false;
+        try {
+            for (const auto& slot : slots_) {
+                void* current{};
+                if (!Read(slot.address, &current, sizeof(current)) ||
+                    (current != detour_ && current != original_)) {
+                    throw std::runtime_error("Previously verified method dispatch alias changed");
+                }
+            }
+            const auto dispatch = Resolve(method_, layout_, module_, original_, detour_);
+            if (dispatch.klass != klass_) throw std::runtime_error("Method declaring identity changed");
+            for (auto* address : dispatch.slots) {
+                auto found = std::find_if(slots_.begin(), slots_.end(), [address](const auto& slot) {
+                    return slot.address == address;
+                });
+                if (found == slots_.end()) {
+                    slots_.push_back({address});
+                    found = std::prev(slots_.end());
+                }
+                if (active_ && !Exchange(*found, original_, detour_, true))
+                    throw std::runtime_error("Method dispatch refresh lost ownership");
             }
             return true;
-        }catch(...){coverage_lost_=true;Disable();return false;}
+        } catch (...) {
+            coverage_lost_ = true;
+            Disable();
+            return false;
+        }
     }
 private:
+    bool RegisterCanonicalEntry()noexcept{
+        try{
+            std::scoped_lock lock(g_method_hook_entries_mutex);
+            const auto [found,inserted]=g_method_hook_entries.try_emplace(method_,MethodHookEntry{detour_,original_});
+            return inserted||(found->second.ingress==detour_&&found->second.canonical==original_);
+        }catch(...){return false;}
+    }
+    void UnregisterCanonicalEntry()noexcept{
+        std::scoped_lock lock(g_method_hook_entries_mutex);
+        const auto found=g_method_hook_entries.find(method_);
+        if(found!=g_method_hook_entries.end()&&found->second.ingress==detour_&&found->second.canonical==original_)
+            g_method_hook_entries.erase(found);
+    }
     bool Exchange(Slot& slot,void* expected,void* desired,bool installing)noexcept{
         if(slot.protection){DWORD ignored{};if(!VirtualProtect(slot.address,sizeof(void*),slot.protection,&ignored))return false;slot.protection=0;}
         if(installing&&slot.patched){void* current{};if(Read(slot.address,&current,sizeof(current))&&current==desired)return true;}
@@ -219,9 +282,14 @@ private:
         return !installing||owned;
     }
     const il2cpp::MethodInfo* method_{};Layout layout_;HMODULE module_{};void* original_{};void* detour_{};const void* klass_{};
-    std::vector<Slot> slots_;bool active_{},coverage_lost_{};
+    std::vector<Slot> slots_;bool active_{},coverage_lost_{},registered_{};
 };
-struct Preparation{const CabbirdUnityMethodHookRequestV1* request;UnityMethodHookPlan* plan;std::string* error;};
+struct Preparation {
+    const CabbirdUnityMethodHookRequestV1* request;
+    const HookManager& hooks;
+    UnityMethodHookPlan* plan;
+    std::string* error;
+};
 CabbirdStatusV1 CABBIRD_CALL Prepare(void* raw,const CabbirdIl2CppApiV2*){
     auto& p=*static_cast<Preparation*>(raw);
     try{
@@ -231,24 +299,43 @@ CabbirdStatusV1 CABBIRD_CALL Prepare(void* raw,const CabbirdIl2CppApiV2*){
         const Candidate* candidate{};Layout layout;
         for(const auto& c:profile->candidates){try{layout=Validate(c,module);candidate=&c;break;}catch(const std::exception&){}}
         if(!candidate)throw std::runtime_error("Method hook instruction evidence does not match this runtime");
-        CabbirdUnityMethodResultV1 metadata{sizeof(metadata)};const il2cpp::MethodInfo* method{};
-        const auto status=ResolveUnityMetadataMethodHandle(&p.request->method,&metadata,&method);
+        CabbirdUnityMethodResultV1 metadata{};
+        metadata.struct_size = sizeof(metadata);
+        const il2cpp::MethodInfo* method{};
+        const auto status = ResolveUnityMetadataMethodHandle(
+            &p.request->method, &metadata, &method, /*allow_host_managed_ingress=*/true);
         if(status.code!=CABBIRD_STATUS_V1_OK){if(status.message.data)*p.error=std::string(status.message.data,status.message.size);return status;}
         const auto dispatch=Resolve(method,layout,module);
         if(p.request->abi_evidence.size){
             const std::string key(p.request->abi_evidence.data,p.request->abi_evidence.size);
             const auto found=candidate->bodies.find(key);
-            if(found==candidate->bodies.end()||!Match(dispatch.entry,module,found->second.bytes)||
-                (found->second.requires_info&&!dispatch.interpreted))throw std::runtime_error("Method native ABI evidence did not match");
+            if (found == candidate->bodies.end() || (found->second.requires_info && !dispatch.interpreted))
+                throw std::runtime_error("Method native ABI evidence did not match");
+            const auto& bytes = found->second.bytes;
+            const bool matches = dispatch.interpreted
+                ? Match(dispatch.entry, module, bytes)
+                : Executable(dispatch.entry, module, bytes.size()) &&
+                    p.hooks.MatchesNativeOriginal(dispatch.entry, bytes);
+            if (!matches) throw std::runtime_error("Method native ABI evidence did not match");
         }
         p.plan->identity=dispatch.interpreted?const_cast<il2cpp::MethodInfo*>(method):dispatch.entry;
         p.plan->original=dispatch.entry;
-        if(dispatch.interpreted){p.plan->flags=CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED;p.plan->operations=std::make_shared<SlotHook>(method,layout,module,dispatch,p.request->detour);}
+        if(dispatch.interpreted){p.plan->flags=CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED;p.plan->operations=std::make_shared<SlotHook>(method,layout,module,dispatch);}
         return Status(CABBIRD_STATUS_V1_OK);
     }catch(const std::exception& e){*p.error=e.what();return Status(CABBIRD_STATUS_V1_UNAVAILABLE);}
     catch(...){*p.error="Method hook preparation failed";return Status(CABBIRD_STATUS_V1_FAILED);}
 }
 CabbirdStatusV1 CABBIRD_CALL Admission(void*,const CabbirdIl2CppApiV2*){return Status(CABBIRD_STATUS_V1_OK);}
+}
+bool ResolveUnityMethodHookCanonicalEntry(
+    const il2cpp::MethodInfo* method,const void* observed_entry,void** canonical_entry)noexcept{
+    if(canonical_entry)*canonical_entry=nullptr;
+    if(!method||!observed_entry||!canonical_entry)return false;
+    std::scoped_lock lock(g_method_hook_entries_mutex);
+    const auto found=g_method_hook_entries.find(method);
+    if(found==g_method_hook_entries.end()||found->second.ingress!=observed_entry)return false;
+    *canonical_entry=found->second.canonical;
+    return true;
 }
 void LoadUnityMethodHookProfile(const std::filesystem::path& source)noexcept{
     std::shared_ptr<Profile> profile;
@@ -278,11 +365,14 @@ void LoadUnityMethodHookProfile(const std::filesystem::path& source)noexcept{
     }catch(...){profile.reset();}
     std::atomic_store(&g_profile,std::shared_ptr<const Profile>(std::move(profile)));
 }
-CabbirdStatusV1 PrepareUnityMethodHook(const CabbirdUnityMethodHookRequestV1& request,UnityMethodHookPlan& plan,std::string& error)noexcept{
+CabbirdStatusV1 PrepareUnityMethodHook(
+    const CabbirdUnityMethodHookRequestV1& request, const HookManager& hooks,
+    UnityMethodHookPlan& plan, std::string& error) noexcept {
     plan={};error.clear();
     const auto* runtime=static_cast<const CabbirdIl2CppServiceV2*>(ProcessAdapterServices().Query(CABBIRD_IL2CPP_SERVICE_V2_ID,2));
     if(!runtime||runtime->struct_size<sizeof(*runtime)||!runtime->with_runtime_v2)return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-    Preparation p{&request,&plan,&error};return runtime->with_runtime_v2(runtime->user,Prepare,&p);
+    Preparation p{&request, hooks, &plan, &error};
+    return runtime->with_runtime_v2(runtime->user, Prepare, &p);
 }
 CabbirdStatusV1 RefreshUnityMethodHookDomain()noexcept{
     const auto* runtime=static_cast<const CabbirdIl2CppServiceV2*>(ProcessAdapterServices().Query(CABBIRD_IL2CPP_SERVICE_V2_ID,2));

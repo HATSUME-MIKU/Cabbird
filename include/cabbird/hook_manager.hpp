@@ -6,12 +6,15 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace cabbird {
+
+class HookChainTrampoline;
 
 class HookBackend {
 public:
@@ -36,6 +39,7 @@ public:
 class HookOperations {
 public:
     virtual ~HookOperations() = default;
+    virtual bool Create(void* ingress, void** original) noexcept = 0;
     virtual bool Enable() noexcept = 0;
     virtual bool Disable() noexcept = 0;
     virtual bool Remove() noexcept = 0;
@@ -66,7 +70,13 @@ public:
         std::string owner, std::uint64_t generation, std::string label,
         void* target, void* detour, void** original);
     bool CreateManaged(std::string owner, std::uint64_t generation, std::string label,
-                       void* identity, std::shared_ptr<HookOperations> operations);
+                       void* identity, void* detour, void** original,
+                       std::shared_ptr<HookOperations> operations, void* expected_original,
+                       bool* source_unavailable = nullptr);
+    // Use the saved entry bytes while this manager owns the native patch.
+    [[nodiscard]] bool MatchesNativeOriginal(
+        void* target, std::span<const std::uint8_t> expected) const;
+    [[nodiscard]] bool Contains(std::string_view owner, std::uint64_t generation, void* target) noexcept;
     bool Refresh(std::string_view owner, std::uint64_t generation, void* target) noexcept;
     bool Enable(std::string_view owner, std::uint64_t generation, void* target) noexcept;
     bool EnableOwner(std::string_view owner, std::uint64_t generation) noexcept;
@@ -86,13 +96,24 @@ public:
 private:
     struct HookRecord;
     struct OwnerGroup;
+    struct HookChain;
+    struct HookNode;
     [[nodiscard]] static std::string GroupKey(std::string_view owner, std::uint64_t generation);
+    [[nodiscard]] bool CreateEntry(
+        std::string owner, std::uint64_t generation, std::string label,
+        void* identity, void* detour, void** original,
+        std::shared_ptr<HookOperations> operations, void* expected_original, bool* source_unavailable);
+    [[nodiscard]] bool RewireChainLocked(HookChain& chain) noexcept;
+    [[nodiscard]] bool DisableGroupLocked(OwnerGroup& group) noexcept;
+    [[nodiscard]] bool DisableHooksLocked(std::span<HookRecord* const> hooks) noexcept;
+    [[nodiscard]] HookRecord* FindHookLocked(const std::string& key, void* target) noexcept;
 
     std::unique_ptr<HookBackend> backend_;
+    std::unique_ptr<HookChainTrampoline> trampoline_;
     std::shared_ptr<ResourceLedger> ledger_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, OwnerGroup> groups_;
-    std::unordered_map<void*, std::string> targets_;
+    std::unordered_map<void*, std::shared_ptr<HookChain>> chains_;
     bool initialized_{};
 };
 

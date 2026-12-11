@@ -88,6 +88,7 @@ set(CABBIRD_CORE_SOURCES
     ${CABBIRD_IMGUI_DX11_SOURCES}
 
     src/hook/hook_manager.cpp
+    src/hook/hook_chain_trampoline.cpp
     src/hook/minhook_backend.cpp
 )
 
@@ -238,3 +239,21 @@ target_link_libraries(cabbird_ported PUBLIC
     cabbird_miniz
 )
 target_link_libraries(cabbird_ported PRIVATE cabbird_mem minhook)
+
+option(CABBIRD_ENABLE_HOOK_CHAIN_TESTS "Build hook chaining unit tests" OFF)
+if(CABBIRD_ENABLE_HOOK_CHAIN_TESTS)
+    add_executable(cabbird_hook_chain_tests
+        src/hook/hook_chain_tests.cpp
+        src/hook/hook_manager.cpp
+        src/hook/hook_chain_trampoline.cpp
+        src/plugin/plugin_scope.cpp
+    )
+    target_include_directories(cabbird_hook_chain_tests PRIVATE include src/hook)
+    target_compile_definitions(cabbird_hook_chain_tests PRIVATE ${CABBIRD_DEFS})
+    target_compile_options(cabbird_hook_chain_tests PRIVATE /W4 /EHsc)
+    set_target_properties(cabbird_hook_chain_tests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    add_test(NAME cabbird_hook_chain_tests COMMAND cabbird_hook_chain_tests)
+endif()

@@ -3,6 +3,7 @@
 #include "cabbird/il2cpp.hpp"
 #include "cabbird/memory.hpp"
 #include "cabbird/thread_local_value.hpp"
+#include "cabbird/unity_method_hook.hpp"
 
 #include <Windows.h>
 #include <Psapi.h>
@@ -94,12 +95,13 @@ bool ExecutableInModule(std::uintptr_t address, const MODULEINFO& module) noexce
 
 CabbirdStatusV1 ResolveUnityMetadataMethod(
     const CabbirdUnityMethodRequestV1* request, CabbirdUnityMethodResultV1* result) {
-    return ResolveUnityMetadataMethodHandle(request, result, nullptr);
+    return ResolveUnityMetadataMethodHandle(
+        request, result, nullptr, /*allow_host_managed_ingress=*/false);
 }
 
 CabbirdStatusV1 ResolveUnityMetadataMethodHandle(
     const CabbirdUnityMethodRequestV1* request, CabbirdUnityMethodResultV1* result,
-    const il2cpp::MethodInfo** selected_method) {
+    const il2cpp::MethodInfo** selected_method, bool allow_host_managed_ingress) {
     if (selected_method) *selected_method = nullptr;
     if (request == nullptr || result == nullptr || request->struct_size < sizeof(*request) ||
         result->struct_size < sizeof(*result) || !ValidText(request->module_name) ||
@@ -169,8 +171,14 @@ CabbirdStatusV1 ResolveUnityMetadataMethodHandle(
     // layout rule is also used by the Unity build resolver and type-system dumper;
     // plugins never read or reproduce it.
     std::uintptr_t address = 0;
-    if (!mem::ReadMemoryInto(reinterpret_cast<std::uintptr_t>(selected), &address, sizeof(address)) ||
-        !ExecutableInModule(address, module))
+    if (!mem::ReadMemoryInto(reinterpret_cast<std::uintptr_t>(selected), &address, sizeof(address)))
+        return Status(CABBIRD_STATUS_V1_UNAVAILABLE, "method native entry is not executable inside its declared module");
+    if (allow_host_managed_ingress) {
+        void* canonical{};
+        if (ResolveUnityMethodHookCanonicalEntry(selected, reinterpret_cast<const void*>(address), &canonical))
+            address = reinterpret_cast<std::uintptr_t>(canonical);
+    }
+    if (!ExecutableInModule(address, module))
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE, "method native entry is not executable inside its declared module");
     if (selected_method) *selected_method = selected;
     result->address = address;

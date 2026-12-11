@@ -16,10 +16,12 @@
     {"id": "cabbird.unity.il2cpp", "minVersion": 1},
     {"id": "cabbird.unity.metadata", "minVersion": 1},
     {"id": "cabbird.game-lifecycle", "minVersion": 1},
+    {"id": "cabbird.ui", "minVersion": 1},
+    {"id": "cabbird.window", "minVersion": 1},
     {"id": "cabbird.localization", "minVersion": 1},
-    {"id": "cabbird.interop.hook", "minVersion": 1},
+    {"id": "cabbird.unity.method-hook", "minVersion": 1},
     {"id": "cabbird.profile", "minVersion": 1},
     {"id": "cabbird.json", "minVersion": 1}
   ],
-  "capabilities": ["ui", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata", "interop-hook", "json"]
+  "capabilities": ["ui", "ui-window", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata", "interop-hook", "json"]
 }

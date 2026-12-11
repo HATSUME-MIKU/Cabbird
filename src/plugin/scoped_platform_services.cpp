@@ -416,6 +416,7 @@ public:
     std::unique_ptr<HookManager> hooks_;
     std::chrono::steady_clock::time_point started_;
 
+    std::mutex hook_submit_mutex_;
     mutable std::mutex mutex_;
     std::unordered_map<std::uint64_t, std::shared_ptr<ConfigState>> configs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<SelfTestState>> self_tests_;
@@ -677,9 +678,11 @@ bool RemoveHook(
     if (!state->active.load(std::memory_order_acquire)) return true;
     if (state->installed) {
         if (!state->owner.scope || !impl.hooks_) return false;
-        if (!impl.hooks_->Remove(
-                state->owner.scope->Owner(), state->owner.scope->Generation(),
-                reinterpret_cast<void*>(state->target), RemainingUntil(deadline))) {
+        const auto& plugin_id = state->owner.scope->Owner();
+        const auto generation = state->owner.scope->Generation();
+        auto* const target = reinterpret_cast<void*>(state->target);
+        if (!impl.hooks_->Remove(plugin_id, generation, target, RemainingUntil(deadline)) &&
+            impl.hooks_->Contains(plugin_id, generation, target)) {
             return false;
         }
         state->installed = false;
@@ -688,6 +691,70 @@ bool RemoveHook(
     std::scoped_lock lock(impl.mutex_);
     impl.hooks_by_token_.erase(state->token);
     return true;
+}
+
+CabbirdStatusV1 InstallHook(
+    ScopedPlatformServices::Impl& impl, const ScopedPluginServiceOwner& owner,
+    std::string_view label, void* detour, UnityMethodHookPlan plan,
+    std::uintptr_t& passthrough, CabbirdGenerationHandleV1& handle,
+    CabbirdUnityMethodHookInfoV1* info = nullptr) noexcept {
+    const bool managed = static_cast<bool>(plan.operations);
+    auto failure = Status(CABBIRD_STATUS_V1_CONFLICT,
+        managed ? "method hook identity conflicts with another owner" : "hook target conflicts with an existing hook");
+    std::shared_ptr<ScopedPlatformServices::Impl::HookState> state;
+    try {
+        state = std::make_shared<ScopedPlatformServices::Impl::HookState>();
+        state->owner = owner;
+        state->target = reinterpret_cast<std::uintptr_t>(plan.identity);
+        const std::string hook_label(label);
+        std::scoped_lock removal_lock(state->removal_mutex);
+        state->token = owner.scope->Register(PluginResourceKind::Hook,
+            (managed ? "method-hook:" : "hook:") + hook_label,
+            [services = &impl, state] { RemoveHook(*services, state, DefaultHookRemovalDeadline()); });
+        if (state->token == 0) return Status(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
+        std::scoped_lock submit_lock(impl.hook_submit_mutex_);
+        if (owner.scope->SourcesFrozen()) {
+            failure = Status(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
+        } else {
+            {
+                std::scoped_lock lock(impl.mutex_);
+                impl.hooks_by_token_.emplace(state->token, state);
+            }
+            const auto& plugin_id = owner.scope->Owner();
+            const auto generation = owner.scope->Generation();
+            void* original{};
+            bool source_unavailable{};
+            const bool created = managed
+                ? impl.hooks_->CreateManaged(plugin_id, generation, hook_label, plan.identity,
+                    detour, &original, std::move(plan.operations), plan.original, &source_unavailable)
+                : impl.hooks_->Create(plugin_id, generation, hook_label, plan.identity, detour, &original);
+            if (created) {
+                state->installed = true;
+                passthrough = reinterpret_cast<std::uintptr_t>(original);
+                handle = {state->token, generation};
+                if (info != nullptr) {
+                    info->flags = plan.flags;
+                    info->original = passthrough;
+                }
+                if (impl.hooks_->Enable(plugin_id, generation, plan.identity)) return Status(CABBIRD_STATUS_V1_OK);
+                source_unavailable = managed;
+            }
+            if (source_unavailable) failure = Status(CABBIRD_STATUS_V1_UNAVAILABLE, "method dispatch ownership changed");
+        }
+    } catch (...) {
+        failure = Status(CABBIRD_STATUS_V1_FAILED, info ? "method hook creation failed" : "hook creation failed");
+    }
+
+    if (!state || state->token == 0) return failure;
+    if (!RemoveHook(impl, state, DefaultHookRemovalDeadline())) {
+        return Status(CABBIRD_STATUS_V1_FAILED, info ? "method hook cleanup failed" : "hook setup cleanup failed");
+    }
+    static_cast<void>(owner.scope->Release(state->token));
+    if (managed && info != nullptr && info->handle.id != 0) {
+        passthrough = 0;
+        *info = {sizeof(*info)};
+    }
+    return failure;
 }
 
 }  // namespace
@@ -1580,52 +1647,12 @@ CabbirdStatusV1 ScopedPlatformServices::CreateHook(
     if (!IsExecutableAddress(request->target)) {
         return Status(CABBIRD_STATUS_V1_FAILED, "hook target failed executable preflight");
     }
-    std::shared_ptr<Impl::HookState> state;
-    try {
-        state = std::make_shared<Impl::HookState>();
-        state->owner = owner;
-        state->target = request->target;
-        state->token = owner.scope->Register(
-            PluginResourceKind::Hook, "hook:" + std::string(request->label.data, request->label.size),
-            [this, state] { RemoveHook(*impl_, state, DefaultHookRemovalDeadline()); });
-        if (state->token == 0) return Status(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
-
-        void* trampoline{};
-        bool created{};
-        {
-            std::scoped_lock removal_lock(state->removal_mutex);
-            {
-                std::scoped_lock lock(impl_->mutex_);
-                impl_->hooks_by_token_.emplace(state->token, state);
-            }
-            if (impl_->hooks_ != nullptr && impl_->hooks_->Create(
-                    owner.scope->Owner(), owner.scope->Generation(),
-                    std::string(request->label.data, request->label.size),
-                    reinterpret_cast<void*>(request->target), request->detour, &trampoline)) {
-                state->installed = true;
-                *original = reinterpret_cast<std::uintptr_t>(trampoline);
-                *handle = {state->token, owner.scope->Generation()};
-                created = impl_->hooks_->Enable(
-                    owner.scope->Owner(), owner.scope->Generation(),
-                    reinterpret_cast<void*>(request->target));
-            }
-        }
-        if (!created) {
-            const bool removed = RemoveHook(*impl_, state, DefaultHookRemovalDeadline());
-            if (removed) static_cast<void>(owner.scope->Release(state->token));
-            return removed
-                ? Status(CABBIRD_STATUS_V1_CONFLICT, "hook target conflicts with an existing hook")
-                : Status(CABBIRD_STATUS_V1_FAILED, "hook setup cleanup failed");
-        }
-        return Status(CABBIRD_STATUS_V1_OK);
-    } catch (...) {
-        if (state && state->token != 0) {
-            if (RemoveHook(*impl_, state, DefaultHookRemovalDeadline())) {
-                static_cast<void>(owner.scope->Release(state->token));
-            }
-        }
-        return Status(CABBIRD_STATUS_V1_FAILED, "hook creation failed");
+    if (!IsExecutableAddress(reinterpret_cast<std::uintptr_t>(request->detour))) {
+        return InvalidArgument("hook detour failed executable preflight");
     }
+    UnityMethodHookPlan plan{reinterpret_cast<void*>(request->target), nullptr, 0, {}};
+    return InstallHook(*impl_, owner, {request->label.data, request->label.size}, request->detour,
+        std::move(plan), *original, *handle);
 }
 
 CabbirdStatusV1 ScopedPlatformServices::CreateUnityMethodHook(
@@ -1638,55 +1665,19 @@ CabbirdStatusV1 ScopedPlatformServices::CreateUnityMethodHook(
         (request->abi_evidence.size && (!request->abi_evidence.data ||
             !IsSafeToken({request->abi_evidence.data, request->abi_evidence.size}))))
         return InvalidArgument("method hook request is invalid");
+    if (!IsExecutableAddress(reinterpret_cast<std::uintptr_t>(request->detour))) {
+        return InvalidArgument("method hook detour failed executable preflight");
+    }
     *info = {sizeof(*info)};
-    std::shared_ptr<Impl::HookState> state;
     try {
         UnityMethodHookPlan plan;
         auto& error = g_method_hook_diagnostic.Get();
-        const auto prepared = PrepareUnityMethodHook(*request, plan, error);
+        const auto prepared = PrepareUnityMethodHook(*request, *impl_->hooks_, plan, error);
         if (prepared.code != CABBIRD_STATUS_V1_OK)
             return Status(prepared.code, error.empty() ? "method hook preparation failed" : error.c_str());
-        if (!plan.operations) {
-            CabbirdHookRequestV1 native{sizeof(native), CABBIRD_HOOK_V1_FUNCTION,
-                reinterpret_cast<std::uintptr_t>(plan.identity), request->detour, request->label};
-            const auto created = CreateHook(owner, &native, request->passthrough, &info->handle);
-            info->original = *request->passthrough;
-            return created;
-        }
-        state = std::make_shared<Impl::HookState>();
-        state->owner = owner;
-        state->target = reinterpret_cast<std::uintptr_t>(plan.identity);
-        state->token = owner.scope->Register(PluginResourceKind::Hook,
-            "method-hook:" + std::string(request->label.data, request->label.size),
-            [this, state] { RemoveHook(*impl_, state, DefaultHookRemovalDeadline()); });
-        if (!state->token) return Status(CABBIRD_STATUS_V1_UNAVAILABLE, "plugin scope is stopping");
-        bool enabled{};
-        {
-            std::scoped_lock removal_lock(state->removal_mutex);
-            {
-                std::scoped_lock lock(impl_->mutex_);
-                impl_->hooks_by_token_.emplace(state->token, state);
-            }
-            if (impl_->hooks_ && impl_->hooks_->CreateManaged(owner.scope->Owner(), owner.scope->Generation(),
-                    std::string(request->label.data, request->label.size), plan.identity, std::move(plan.operations))) {
-                state->installed = true;
-                info->flags = plan.flags;
-                info->original = reinterpret_cast<std::uintptr_t>(plan.original);
-                *request->passthrough = info->original;
-                info->handle = {state->token, owner.scope->Generation()};
-                enabled = impl_->hooks_->Enable(owner.scope->Owner(), owner.scope->Generation(), plan.identity);
-            }
-        }
-        if (!enabled) {
-            const bool removed = RemoveHook(*impl_, state, DefaultHookRemovalDeadline());
-            if (removed) static_cast<void>(owner.scope->Release(state->token));
-            return Status(removed ? CABBIRD_STATUS_V1_CONFLICT : CABBIRD_STATUS_V1_FAILED,
-                removed ? "method hook identity conflicts with another owner" : "method hook cleanup failed");
-        }
-        return Status(CABBIRD_STATUS_V1_OK);
+        return InstallHook(*impl_, owner, {request->label.data, request->label.size}, request->detour,
+            std::move(plan), *request->passthrough, info->handle, info);
     } catch (...) {
-        if (state && state->token && RemoveHook(*impl_, state, DefaultHookRemovalDeadline()))
-            static_cast<void>(owner.scope->Release(state->token));
         return Status(CABBIRD_STATUS_V1_FAILED, "method hook creation failed");
     }
 }
@@ -1702,7 +1693,6 @@ CabbirdStatusV1 ScopedPlatformServices::RefreshUnityMethodHook(
         if (found != impl_->hooks_by_token_.end()) state = found->second;
     }
     if (!Owns(state, owner, handle)) return Status(CABBIRD_STATUS_V1_NOT_FOUND, "method hook handle is stale");
-    std::scoped_lock removal_lock(state->removal_mutex);
     return impl_->hooks_ && impl_->hooks_->Refresh(owner.scope->Owner(), owner.scope->Generation(),
             reinterpret_cast<void*>(state->target))
         ? Status(CABBIRD_STATUS_V1_OK)
@@ -1853,9 +1843,12 @@ bool ScopedPlatformServices::RevokeScope(
     const std::chrono::steady_clock::time_point deadline,
     const ScopedPlatformRevokePhase phase) noexcept {
     if (owner.scope == nullptr) return true;
+    owner.scope->FreezeCallbackSources();
     std::vector<std::shared_ptr<Impl::HookState>> hooks;
     std::vector<std::uint64_t> other_tokens;
     {
+        // Wait for installs that passed admission before the scope was frozen.
+        std::scoped_lock submit_lock(impl_->hook_submit_mutex_);
         std::scoped_lock lock(impl_->mutex_);
         const auto collect = [&](const auto& map) {
             for (const auto& [token, state] : map) {
@@ -1879,23 +1872,25 @@ bool ScopedPlatformServices::RevokeScope(
         return left->token > right->token;
     });
     if (!hooks.empty()) {
-        // Disable the owner in one backend batch, drain its callback leases,
-        // then remove the disabled hooks without more thread suspensions.
-        if (impl_->hooks_ == nullptr ||
-            !impl_->hooks_->RemoveOwner(
-                owner.scope->Owner(), owner.scope->Generation(),
-                RemainingUntil(deadline))) {
-            return false;
-        }
+        const auto& plugin_id = owner.scope->Owner();
+        const auto generation = owner.scope->Generation();
+        const bool removed_owner = impl_->hooks_->RemoveOwner(plugin_id, generation, RemainingUntil(deadline));
+        bool hooks_removed = true;
         for (const auto& state : hooks) {
-            state->installed = false;
-            state->active.store(false, std::memory_order_release);
+            {
+                std::scoped_lock removal_lock(state->removal_mutex);
+                if (!removed_owner && state->installed && impl_->hooks_->Contains(
+                        plugin_id, generation, reinterpret_cast<void*>(state->target))) {
+                    hooks_removed = false;
+                    continue;
+                }
+                state->installed = false;
+                std::scoped_lock lock(impl_->mutex_);
+                RemoveState(impl_->hooks_by_token_, state);
+            }
             static_cast<void>(owner.scope->Release(state->token));
         }
-        std::scoped_lock lock(impl_->mutex_);
-        for (const auto& state : hooks) {
-            impl_->hooks_by_token_.erase(state->token);
-        }
+        if (!hooks_removed) return false;
     }
     std::sort(other_tokens.begin(), other_tokens.end(), std::greater<>());
     other_tokens.erase(std::unique(other_tokens.begin(), other_tokens.end()), other_tokens.end());
